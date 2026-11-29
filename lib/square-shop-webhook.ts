@@ -85,6 +85,9 @@ const cents = (m: MoneyLike) => Number(m?.amount ?? 0);
 const str = (v: string | null | undefined) => (v ?? "").trim();
 
 export function toShopOrder(order: SquareOrderLike, payment: WebhookPayment): ShopOrder {
+  // Only SHIPMENT means "ship it". Everything else is Pickup: PICKUP, no
+  // fulfilment at all, and DIGITAL, which Square's payment links put on
+  // the theme's pickup orders.
   const shipment = (order.fulfillments ?? []).find((f) => f.type === "SHIPMENT");
   const recipient: RecipientLike | null | undefined =
     shipment?.shipmentDetails?.recipient ??

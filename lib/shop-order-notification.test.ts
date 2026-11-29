@@ -94,6 +94,22 @@ test("pickup order: 'Pickup', no shipping row, email falls back to buyer_email_a
   assert.doesNotMatch(html, /Shipping/);
 });
 
+test("DIGITAL fulfilment (payment-link pickup orders) shows Pickup in subject and body", () => {
+  const digitalOrder: SquareOrderLike = {
+    ...pickupOrder,
+    id: "ORDER_DIGITAL_1",
+    fulfillments: [{ type: "DIGITAL" }],
+  };
+  const o = toShopOrder(digitalOrder, payment({ order_id: "ORDER_DIGITAL_1" }));
+  assert.equal(o.fulfilment, "PICKUP");
+  assert.equal(o.address, null);
+  assert.equal(o.customer.email, "buyer@example.com");
+  const { subject, html } = buildShopOrderEmail(o);
+  assert.equal(subject, "🛍️ New shop order: $299.00 (1 item), Pickup");
+  assert.match(html, /Fulfilment<\/td>\s*<td[^>]*>Pickup<\/td>/);
+  assert.doesNotMatch(html, /Ship to|Shipping/);
+});
+
 test("multi-item order: item count sums quantities, total includes shipping", () => {
   const o: ShopOrder = {
     orderId: "ORDER_MULTI",

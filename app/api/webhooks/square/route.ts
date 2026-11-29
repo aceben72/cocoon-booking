@@ -26,6 +26,16 @@ function supabase() {
 
 const TABLE = "shop_order_notifications";
 
+async function squareClient() {
+  const { SquareClient, SquareEnvironment } = await import("square");
+  return new SquareClient({
+    token: process.env.SQUARE_ACCESS_TOKEN,
+    environment: process.env.SQUARE_ENVIRONMENT === "production"
+      ? SquareEnvironment.Production
+      : SquareEnvironment.Sandbox,
+  });
+}
+
 export async function POST(request: NextRequest) {
   const signatureKey = process.env.SQUARE_WEBHOOK_SIGNATURE_KEY;
   const notificationUrl = process.env.SQUARE_WEBHOOK_URL;
@@ -43,13 +53,7 @@ export async function POST(request: NextRequest) {
     notificationUrl,
 
     fetchOrder: async (orderId) => {
-      const { SquareClient, SquareEnvironment } = await import("square");
-      const client = new SquareClient({
-        token: process.env.SQUARE_ACCESS_TOKEN,
-        environment: process.env.SQUARE_ENVIRONMENT === "production"
-          ? SquareEnvironment.Production
-          : SquareEnvironment.Sandbox,
-      });
+      const client = await squareClient();
       try {
         const { order } = await client.orders.get({ orderId });
         return (order ?? null) as SquareOrderLike | null;
@@ -58,6 +62,14 @@ export async function POST(request: NextRequest) {
         if ((err as { statusCode?: number }).statusCode === 404) return null;
         throw err;
       }
+    },
+
+    // Read-only lookup to fill a blank name/phone (DIGITAL pickup orders have
+    // no fulfilment recipient). The handler ignores errors from this.
+    fetchCustomer: async (customerId) => {
+      const client = await squareClient();
+      const { customer } = await client.customers.get({ customerId });
+      return customer ?? null;
     },
 
     claim: async (orderId, paymentId) => {

@@ -55,6 +55,7 @@ interface RecipientLike {
 export interface SquareOrderLike {
   id?: string;
   referenceId?: string | null;
+  customerId?: string | null;
   lineItems?: Array<{
     name?: string | null;
     variationName?: string | null;
@@ -77,14 +78,41 @@ export interface WebhookPayment {
   status?: string;
   order_id?: string;
   buyer_email_address?: string;
+  customer_id?: string;
+  billing_address?: { first_name?: string; last_name?: string } | null;
   created_at?: string;
   updated_at?: string;
 }
 
+/** The fields we read from a Square Customers API record. */
+export interface SquareCustomerLike {
+  givenName?: string | null;
+  familyName?: string | null;
+  emailAddress?: string | null;
+  phoneNumber?: string | null;
+}
+
 const cents = (m: MoneyLike) => Number(m?.amount ?? 0);
 const str = (v: string | null | undefined) => (v ?? "").trim();
+const fullName = (first?: string | null, last?: string | null) =>
+  [str(first), str(last)].filter(Boolean).join(" ");
 
-export function toShopOrder(order: SquareOrderLike, payment: WebhookPayment): ShopOrder {
+export function customerIdFor(order: SquareOrderLike, payment: WebhookPayment): string {
+  return str(payment.customer_id) || str(order.customerId);
+}
+
+/**
+ * Customer details, first non-blank wins:
+ *   name:  fulfilment recipient → Square customer record → payment billing_address
+ *   email: fulfilment recipient → payment buyer_email_address → customer record
+ *   phone: fulfilment recipient → customer record
+ * DIGITAL (pickup) orders have no recipient, so they rely on the fallbacks.
+ */
+export function toShopOrder(
+  order: SquareOrderLike,
+  payment: WebhookPayment,
+  customerRecord?: SquareCustomerLike | null,
+): ShopOrder {
   // Only SHIPMENT means "ship it". Everything else is Pickup: PICKUP, no
   // fulfilment at all, and DIGITAL, which Square's payment links put on
   // the theme's pickup orders.
@@ -128,9 +156,15 @@ export function toShopOrder(order: SquareOrderLike, payment: WebhookPayment): Sh
     fulfilment: shipment ? "SHIPMENT" : "PICKUP",
     address,
     customer: {
-      name: str(recipient?.displayName),
-      email: str(recipient?.emailAddress) || str(payment.buyer_email_address),
-      phone: str(recipient?.phoneNumber),
+      name:
+        str(recipient?.displayName) ||
+        fullName(customerRecord?.givenName, customerRecord?.familyName) ||
+        fullName(payment.billing_address?.first_name, payment.billing_address?.last_name),
+      email:
+        str(recipient?.emailAddress) ||
+        str(payment.buyer_email_address) ||
+        str(customerRecord?.emailAddress),
+      phone: str(recipient?.phoneNumber) || str(customerRecord?.phoneNumber),
     },
   };
 }
@@ -141,6 +175,8 @@ export interface ShopWebhookDeps {
   signatureKey: string;
   notificationUrl: string;
   fetchOrder: (orderId: string) => Promise<SquareOrderLike | null>;
+  /** Square Customers API lookup. Errors are logged and ignored. */
+  fetchCustomer: (customerId: string) => Promise<SquareCustomerLike | null>;
   /** true if this call claimed the order (no row yet, or a stale unsent claim). */
   claim: (orderId: string, paymentId: string) => Promise<boolean>;
   markNotified: (orderId: string) => Promise<void>;
@@ -212,8 +248,21 @@ export async function handleSquareWebhook(
     return { status: 200, body: "ignored: already notified" };
   }
 
+  // Fill a blank name/phone from the Square customer record. Best effort:
+  // a failed lookup never stops the email.
+  let shopOrder = toShopOrder(order, payment);
+  const customerId = customerIdFor(order, payment);
+  if (customerId && (!shopOrder.customer.name || !shopOrder.customer.phone)) {
+    try {
+      const record = await deps.fetchCustomer(customerId);
+      if (record) shopOrder = toShopOrder(order, payment, record);
+    } catch (err) {
+      log.error(`[shop-webhook] order ${orderId}: customer ${customerId} lookup failed (sending anyway)`, err);
+    }
+  }
+
   try {
-    await deps.send(toShopOrder(order, payment));
+    await deps.send(shopOrder);
   } catch (err) {
     log.error(`[shop-webhook] order ${orderId}: email failed`, err);
     try {

@@ -8,6 +8,7 @@ import {
   toShopOrder,
   verifySquareSignature,
   type ShopWebhookDeps,
+  type SquareCustomerLike,
   type SquareOrderLike,
 } from "./square-shop-webhook.ts";
 
@@ -150,13 +151,19 @@ const URL_ = "https://booking.example.test/api/webhooks/square";
 const sign = (body: string, url = URL_) =>
   createHmac("sha256", KEY).update(url + body).digest("base64");
 
-function fakeDeps(orders: Record<string, SquareOrderLike>, sendImpl?: () => Promise<void>) {
+function fakeDeps(
+  orders: Record<string, SquareOrderLike>,
+  sendImpl?: () => Promise<void>,
+  customers: Record<string, SquareCustomerLike> = {},
+) {
   const rows = new Map<string, { notified: boolean }>();
   const sent: ShopOrder[] = [];
+  const customerLookups: string[] = [];
   const deps: ShopWebhookDeps = {
     signatureKey: KEY,
     notificationUrl: URL_,
     fetchOrder: async (id) => orders[id] ?? null,
+    fetchCustomer: async (id) => { customerLookups.push(id); return customers[id] ?? null; },
     claim: async (id) => {
       if (rows.has(id)) return false;
       rows.set(id, { notified: false });
@@ -167,7 +174,7 @@ function fakeDeps(orders: Record<string, SquareOrderLike>, sendImpl?: () => Prom
     send: async (o) => { if (sendImpl) await sendImpl(); sent.push(o); },
     log: { info: () => {}, error: () => {} },
   };
-  return { deps, rows, sent };
+  return { deps, rows, sent, customerLookups };
 }
 
 const event = (type: string, p: Record<string, unknown>) =>
@@ -238,4 +245,76 @@ test("Square order fetch failure → 500 (retry), nothing claimed", async () => 
   const body = event("payment.updated", payment());
   assert.equal((await handleSquareWebhook(body, sign(body), deps)).status, 500);
   assert.equal(rows.size, 0);
+});
+
+// ── Customer name/phone fallbacks (DIGITAL pickup orders have no recipient) ──
+
+const digitalOrder = (over: Partial<SquareOrderLike> = {}): SquareOrderLike => ({
+  ...pickupOrder,
+  id: "ORDER_DIGITAL_2",
+  fulfillments: [{ type: "DIGITAL" }],
+  ...over,
+});
+const cust: SquareCustomerLike = { givenName: "Pat", familyName: "Example", phoneNumber: "+61411111111" };
+
+test("fallback 1: payment.customer_id → Square customer record name + phone", async () => {
+  const { deps, sent, customerLookups } = fakeDeps({ ORDER_DIGITAL_2: digitalOrder() }, undefined, { CUST_1: cust });
+  const body = event("payment.updated", payment({
+    order_id: "ORDER_DIGITAL_2",
+    customer_id: "CUST_1",
+    billing_address: { first_name: "Billing", last_name: "Name" },
+  }));
+  assert.equal((await handleSquareWebhook(body, sign(body), deps)).body, "notified");
+  assert.deepEqual(customerLookups, ["CUST_1"]);
+  assert.deepEqual(sent[0].customer, { name: "Pat Example", email: "buyer@example.com", phone: "+61411111111" });
+  assert.match(buildShopOrderEmail(sent[0]).html, /Pat Example[\s\S]*\+61411111111/);
+});
+
+test("fallback 1b: order.customerId is used when the payment has none", async () => {
+  const { deps, sent, customerLookups } = fakeDeps(
+    { ORDER_DIGITAL_2: digitalOrder({ customerId: "CUST_2" }) }, undefined, { CUST_2: cust });
+  const body = event("payment.updated", payment({ order_id: "ORDER_DIGITAL_2" }));
+  await handleSquareWebhook(body, sign(body), deps);
+  assert.deepEqual(customerLookups, ["CUST_2"]);
+  assert.equal(sent[0].customer.name, "Pat Example");
+  assert.equal(sent[0].customer.phone, "+61411111111");
+});
+
+test("fallback 2: no customer_id → payment.billing_address name, phone blank, no lookup", async () => {
+  const { deps, sent, customerLookups } = fakeDeps({ ORDER_DIGITAL_2: digitalOrder() });
+  const body = event("payment.updated", payment({
+    order_id: "ORDER_DIGITAL_2",
+    billing_address: { first_name: "Billie", last_name: "Address" },
+  }));
+  await handleSquareWebhook(body, sign(body), deps);
+  assert.deepEqual(customerLookups, []);
+  assert.deepEqual(sent[0].customer, { name: "Billie Address", email: "buyer@example.com", phone: "" });
+});
+
+test("customer lookup error → email still sent, name from billing_address", async () => {
+  const { deps, sent } = fakeDeps({ ORDER_DIGITAL_2: digitalOrder() });
+  deps.fetchCustomer = async () => { throw new Error("Square 500"); };
+  const body = event("payment.updated", payment({
+    order_id: "ORDER_DIGITAL_2",
+    customer_id: "CUST_X",
+    billing_address: { first_name: "Billie", last_name: "Address" },
+  }));
+  assert.deepEqual(await handleSquareWebhook(body, sign(body), deps), { status: 200, body: "notified" });
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].customer.name, "Billie Address");
+  assert.equal(sent[0].customer.phone, "");
+});
+
+test("no source has them → name and phone blank; shipping recipient wins and skips lookup", async () => {
+  const { deps, sent, customerLookups } = fakeDeps(
+    { ORDER_DIGITAL_2: digitalOrder(), ORDER_SHIP_1: shippingOrder }, undefined, { CUST_1: cust });
+  const bare = event("payment.updated", payment({ order_id: "ORDER_DIGITAL_2", buyer_email_address: undefined }));
+  await handleSquareWebhook(bare, sign(bare), deps);
+  assert.deepEqual(sent[0].customer, { name: "", email: "", phone: "" });
+
+  const ship = event("payment.updated", payment({ customer_id: "CUST_1" }));
+  await handleSquareWebhook(ship, sign(ship), deps);
+  assert.deepEqual(customerLookups, []); // recipient already had name + phone
+  assert.equal(sent[1].customer.name, "Jane Citizen");
+  assert.equal(sent[1].customer.phone, "+61400000000");
 });

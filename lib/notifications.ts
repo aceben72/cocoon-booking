@@ -1107,6 +1107,151 @@ function buildPendingPaymentCancellationEmail(p: {
   `);
 }
 
+// ── Internal: new online-shop order alert to Amanda ───────────────────────
+// Sent by the Square webhook (app/api/webhooks/square) once a shop payment is
+// COMPLETED. Shop orders are Square Payment Links created by the WordPress
+// theme, tagged order.reference_id = "shop".
+
+export interface ShopOrderLine {
+  name: string;
+  quantity: number;
+  totalCents: number;      // line total (qty × unit price, after any discount)
+}
+
+export interface ShopOrderAddress {
+  line1?: string;
+  line2?: string;
+  locality?: string;       // suburb
+  state?: string;          // administrative_district_level_1
+  postcode?: string;
+  country?: string;
+}
+
+export interface ShopOrder {
+  orderId: string;
+  paidAtISO: string;
+  lines: ShopOrderLine[];
+  shippingCents: number;   // sum of service charges (the "Shipping" fee); 0 for pickup
+  totalCents: number;
+  fulfilment: "SHIPMENT" | "PICKUP";
+  address: ShopOrderAddress | null;
+  customer: { name: string; email: string; phone: string };
+}
+
+function escapeHtml(s: string) {
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function dollars(cents: number) {
+  return `$${(cents / 100).toFixed(2)}`;
+}
+
+export function shopOrderSubject(o: ShopOrder) {
+  const items = o.lines.reduce((n, l) => n + l.quantity, 0);
+  const itemLabel = `${items} item${items === 1 ? "" : "s"}`;
+  const fulfil = o.fulfilment === "SHIPMENT" ? "Ship" : "Pickup";
+  return `🛍️ New shop order: ${dollars(o.totalCents)} (${itemLabel}), ${fulfil}`;
+}
+
+export function buildShopOrderEmail(o: ShopOrder): { subject: string; html: string } {
+  const cell = "padding:6px 0;font-size:14px;color:#1a1a1a;line-height:1.4;vertical-align:top;";
+  const lineRows = o.lines.map((l) => `<tr>
+      <td style="${cell}">${escapeHtml(l.name)}</td>
+      <td style="${cell}text-align:center;width:44px;color:#7a6f68;">×${l.quantity}</td>
+      <td style="${cell}text-align:right;width:80px;">${dollars(l.totalCents)}</td>
+    </tr>`).join("");
+  const shippingRow = o.shippingCents > 0
+    ? `<tr>
+      <td style="${cell}color:#7a6f68;" colspan="2">Shipping</td>
+      <td style="${cell}text-align:right;color:#7a6f68;">${dollars(o.shippingCents)}</td>
+    </tr>`
+    : "";
+  const totalRow = `<tr>
+      <td style="${cell}border-top:1px solid #f0ebe4;padding-top:10px;" colspan="2"><strong>Total</strong></td>
+      <td style="${cell}border-top:1px solid #f0ebe4;padding-top:10px;text-align:right;"><strong>${dollars(o.totalCents)}</strong></td>
+    </tr>`;
+
+  let fulfilHtml = "Pickup";
+  if (o.fulfilment === "SHIPMENT") {
+    const a = o.address ?? {};
+    const parts = [
+      a.line1,
+      a.line2,
+      [a.locality, a.state, a.postcode].filter(Boolean).join(" "),
+      a.country && a.country !== "AU" ? a.country : "",
+    ].filter((p): p is string => !!p && p.trim() !== "");
+    fulfilHtml = `<strong>Ship to</strong><br>${parts.map(escapeHtml).join("<br>")}`;
+  }
+
+  const { name, email, phone } = o.customer;
+  const emailHtml = email
+    ? `<a href="mailto:${escapeHtml(email)}" style="color:#044e77;text-decoration:none;">${escapeHtml(email)}</a>`
+    : "";
+  const phoneHtml = phone
+    ? `<a href="tel:${escapeHtml(phone)}" style="color:#044e77;text-decoration:none;">${escapeHtml(phone)}</a>`
+    : "";
+  const paidAt = `${aestDate(o.paidAtISO)}, ${aestTime(o.paidAtISO)}`;
+
+  const html = emailWrapper(`
+    <h1 style="font-family:'Cormorant Garamond',Georgia,serif;font-size:26px;font-weight:400;
+               font-style:italic;color:#044e77;margin:0 0 20px;">
+      New shop order
+    </h1>
+    <table cellpadding="0" cellspacing="0" style="width:100%;border-collapse:collapse;margin-bottom:20px;">
+      ${lineRows}
+      ${shippingRow}
+      ${totalRow}
+    </table>
+    <table cellpadding="0" cellspacing="0" style="width:100%;border-collapse:collapse;">
+      ${adminRow("Fulfilment", fulfilHtml)}
+      ${adminRow("Customer", escapeHtml(name))}
+      ${adminRow("Email", emailHtml)}
+      ${adminRow("Phone", phoneHtml)}
+      ${adminRow("Paid", paidAt)}
+      ${adminRow("Square order", `<span style="font-family:monospace;font-size:13px;">${escapeHtml(o.orderId)}</span>`)}
+    </table>
+  `);
+
+  return { subject: shopOrderSubject(o), html };
+}
+
+/**
+ * Like sendEmail(), but throws when Resend is not configured or rejects the
+ * send, so the webhook can return 5xx and let Square retry. Existing callers
+ * keep using sendEmail() unchanged.
+ */
+async function sendEmailOrThrow(p: { to: string; subject: string; html: string; replyTo?: string }) {
+  const key = process.env.RESEND_API_KEY;
+  if (!key) throw new Error("RESEND_API_KEY is not set");
+  const res = await fetch("https://api.resend.com/emails", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      from: "Cocoon Skin & Beauty <amanda@cocoonskinandbeauty.com.au>",
+      reply_to: [p.replyTo || "amanda@cocoonskinandbeauty.com.au"],
+      to: p.to,
+      subject: p.subject,
+      html: p.html,
+    }),
+  });
+  if (!res.ok) {
+    const detail = await res.text().catch(() => "");
+    throw new Error(`Resend ${res.status}: ${detail.slice(0, 300)}`);
+  }
+}
+
+/** Throws on failure; the caller decides whether to retry. */
+export async function sendShopOrderNotification(order: ShopOrder) {
+  const to = process.env.SHOP_ORDER_NOTIFY_EMAIL || "amanda@cocoonskinandbeauty.com.au";
+  const { subject, html } = buildShopOrderEmail(order);
+  await sendEmailOrThrow({ to, subject, html, replyTo: order.customer.email || undefined });
+}
+
 // ── Mailchimp ─────────────────────────────────────────────────────────────
 
 const MAILCHIMP_AUDIENCE_ID = "89c5fafdee";
